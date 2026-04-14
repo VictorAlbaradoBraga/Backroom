@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="pt-br">
+<head>
+  <meta charset="UTF-8" />
+  <title>Backrooms Labirinto - Protótipo Jogável</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { margin: 0; overflow: hidden; font-family: 'Arial',sans-serif; background:#000 }
+    canvas { display:block; width:100%; height:100% }
+    #ui-container{ position:absolute; width:100%; height:100%; display:flex; flex-direction:column; justify-content:center; align-items:center; pointer-events:none; z-index:100 }
+    #instructions{ color:#ffcc00; background:rgba(0,0,0,0.85); padding:24px; border-radius:8px; text-align:center; max-width:640px; border:2px solid #ffcc00; box-shadow:0 0 20px rgba(255,204,0,0.4); pointer-events:auto }
+    #instructions.hidden{ display:none }
+    #start-button{ background:#ffcc00; color:#000; border:none; padding:10px 22px; font-size:16px; border-radius:6px; margin-top:12px; cursor:pointer; font-weight:700 }
+    #hud{ position:absolute; bottom:16px; left:16px; color:#ffcc00; background:rgba(0,0,0,0.6); padding:8px 12px; border-radius:6px; font-size:14px; z-index:99 }
+    #monster-alert{ position:absolute; top:16px; left:50%; transform:translateX(-50%); color:#ff4444; background:rgba(0,0,0,0.7); padding:8px 12px; border-radius:6px; font-weight:700; display:none; z-index:99 }
+    .noise-overlay{ position:fixed; top:0; left:0; width:100%; height:100%; pointer-events:none; z-index:98; opacity:0.08; background-image: url('data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIzMDAiIGhlaWdodD0iMzAwIj48cmVjdCB3aWR0aD0iMzAwIiBoZWlnaHQ9IjMwMCIgZmlsbD0iI2YwZjBmMCIgIG9wYWNpdHk9Ii4yIi8+PC9zdmc+'); }
+    #game-over{ position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); color:#ff2222; background:rgba(0,0,0,0.9); padding:36px; border-radius:8px; text-align:center; border:3px solid #ff2222; display:none; z-index:101; width:80%; max-width:520px }
+    #restart-button{ background:#ff2222; color:#fff; border:none; padding:10px 20px; font-size:16px; border-radius:6px; margin-top:12px; cursor:pointer }
+  </style>
+</head>
+<body>
+  <div id="ui-container">
+    <div id="instructions">
+      <h1 style="margin:0 0 8px 0;">BACKROOMS — LABIRINTO</h1>
+      <p>Você acorda em um labirinto de salas. Agora o layout é de labirinto de verdade (algoritmo de "maze"), e há colisões com paredes.</p>
+      <p>WASD — mover | Shift — correr | Mouse — olhar | ESC — soltar mouse</p>
+      <button id="start-button">ENTRAR</button>
+    </div>
+  </div>
+
+  <div id="hud">Salas visitadas: <span id="rooms-count">0</span></div>
+  <div id="monster-alert">ALERTA: ELE TE VIU! FUJA!</div>
+  <div id="game-over"><h2>FIM DE JOGO</h2><p>O monstro te alcançou.</p><p>Salas visitadas: <span id="final-score">0</span></p><button id="restart-button">TENTAR NOVAMENTE</button></div>
+  <div class="noise-overlay"></div>
+
+  <!-- Three.js -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/three@0.128.0/examples/js/controls/PointerLockControls.min.js"></script>
+
+  <script>
+  // ====== CONFIGURAÇÕES ======
+  const CELL_SIZE = 12;        // tamanho de cada célula do labirinto
+  const WALL_HEIGHT = 5;
+  const MAZE_COLS = 11;        // número de células no eixo X (deve ser ímpar para corredor central)
+  const MAZE_ROWS = 11;        // número de células no eixo Z
+  const OPENING_PROB = 0.0;    // não usado agora (carve maze)
+
+  // variáveis three
+  let scene, camera, renderer, controls;
+  let wallMaterial, floorMaterial, ceilingMaterial;
+  let collisionBoxes = []; // THREE.Box3 para colisões
+
+  // jogador
+  let speed = 0.12;
+  const keys = {};
+
+  // sistema de labirinto
+  let maze = [];
+  let visitedCells = new Set();
+  let roomsVisited = 0;
+
+  // monstro
+  let monster, monsterState='patrol', monsterSpeed=0.04, chaseSpeed=0.12, patrolPoints=[], currentPatrolIndex=0, monsterDetectionRadius=10, detectionCounter=0;
+
+  // UI
+  const instructions = document.getElementById('instructions');
+  const startButton = document.getElementById('start-button');
+  const roomsCountEl = document.getElementById('rooms-count');
+  const monsterAlert = document.getElementById('monster-alert');
+  const gameOverEl = document.getElementById('game-over');
+  const finalScoreEl = document.getElementById('final-score');
+  const restartButton = document.getElementById('restart-button');
+
+  startButton.addEventListener('click', init);
+  restartButton.addEventListener('click', init);
+
+  // ====== FUNÇÕES DE MAZE (Recursive Backtracker) ======
+  function createEmptyGrid(cols, rows) {
+    const g = [];
+    for (let z=0; z<rows; z++) {
+      const row = [];
+      for (let x=0; x<cols; x++) {
+        row.push({ x, z, walls: {N:true,S:true,E:true,W:true}, visited:false });
+      }
+      g.push(row);
+    }
+    return g;
+  }
+
+  function indexValid(x,z){ return x>=0 && z>=0 && z<maze.length && x<maze[0].length }
+
+  function carveMaze(startX=0,startZ=0){
+    const stack = [];
+    const start = maze[startZ][startX];
+    start.visited = true;
+    stack.push(start);
+
+    while(stack.length>0){
+      const current = stack[stack.length-1];
+      const neighbors = [];
+      const dirs = [ [0,-1,'N','S'], [0,1,'S','N'], [1,0,'E','W'], [-1,0,'W','E'] ];
+      for (const d of dirs){
+        const nx = current.x + d[0];
+        const nz = current.z + d[1];
+        if (indexValid(nx,nz) && !maze[nz][nx].visited){ neighbors.push({cell:maze[nz][nx],dir:d[2],odir:d[3]}); }
+      }
+      if (neighbors.length>0){
+        const pick = neighbors[Math.floor(Math.random()*neighbors.length)];
+        // remover paredes entre current e pick.cell
+        current.walls[pick.dir] = false;
+        pick.cell.walls[pick.odir] = false;
+        pick.cell.visited = true;
+        stack.push(pick.cell);
+      } else {
+        stack.pop();
+      }
+    }
+  }
+
+  // ====== THREE: criação de materiais e cena ======
+  function createMaterials(){
+    wallMaterial = new THREE.MeshLambertMaterial({ color:0xffe97a, emissive:0x220000, emissiveIntensity:0.02 });
+    const canvas = document.createElement('canvas'); canvas.width=256; canvas.height=256; const ctx = canvas.getContext('2d');
+    ctx.fillStyle = '#ffdd99'; ctx.fillRect(0,0,256,256);
+    ctx.fillStyle = '#ffcc66'; for(let i=0;i<256;i+=16){ for(let j=0;j<256;j+=16){ if((i+j)%32===0) ctx.fillRect(i,j,8,8); }}
+    const texture = new THREE.CanvasTexture(canvas); texture.wrapS=THREE.RepeatWrapping; texture.wrapT=THREE.RepeatWrapping; texture.repeat.set(4,4);
+    floorMaterial = new THREE.MeshLambertMaterial({ map:texture, emissive:0x443300, emissiveIntensity:0.02 });
+    ceilingMaterial = new THREE.MeshLambertMaterial({ color:0xfff5cc, emissive:0x443300, emissiveIntensity:0.01 });
+  }
+
+  function init(){
+    // reset simples
+    collisionBoxes = [];
+    roomsVisited = 0; roomsCountEl.textContent = roomsVisited;
+    monsterState='patrol'; detectionCounter=0; monsterAlert.style.display='none'; gameOverEl.style.display='none';
+
+    // clean scene if exists
+    if (scene){ while(scene.children.length>0) scene.remove(scene.children[0]); }
+    scene = new THREE.Scene(); scene.background = new THREE.Color(0x222222); scene.fog = new THREE.FogExp2(0xcccccc, 0.004);
+
+    camera = new THREE.PerspectiveCamera(75,window.innerWidth/window.innerHeight,0.1,1000); camera.position.set(CELL_SIZE/2,1.8,CELL_SIZE/2);
+
+    if (renderer){ document.body.removeChild(renderer.domElement); }
+    renderer = new THREE.WebGLRenderer({ antialias:true }); renderer.setSize(window.innerWidth,window.innerHeight); renderer.shadowMap.enabled=true; document.body.appendChild(renderer.domElement);
+
+    // lights
+    const ambient = new THREE.AmbientLight(0xcccccc,0.5); scene.add(ambient);
+    const dir = new THREE.DirectionalLight(0xfff9d0,0.8); dir.position.set(0,20,0); dir.castShadow=true; scene.add(dir);
+
+    createMaterials();
+
+    // gerar labirinto
+    maze = createEmptyGrid(MAZE_COLS, MAZE_ROWS);
+    carveMaze(0,0);
+
+    // construir malha do labirinto com paredes físicas (box) e chão
+    buildMazeMeshes();
+
+    // criar monstro
+    createMonster();
+
+    // controles
+    controls = new THREE.PointerLockControls(camera, document.body);
+    document.addEventListener('keydown', e=> keys[e.code]=true);
+    document.addEventListener('keyup', e=> keys[e.code]=false);
+    document.body.addEventListener('click', ()=>{ if (!controls.isLocked) document.body.requestPointerLock(); });
+    document.addEventListener('pointerlockchange', ()=>{ if (document.pointerLockElement===document.body){ controls.lock(); instructions.classList.add('hidden'); } else { controls.unlock(); instructions.classList.remove('hidden'); } });
+
+    window.addEventListener('resize', onResize);
+
+    animate();
+  }
+
+  function buildMazeMeshes(){
+    const half = CELL_SIZE/2;
+    // chão grande
+    const totalWidth = MAZE_COLS*CELL_SIZE; const totalDepth = MAZE_ROWS*CELL_SIZE;
+    const floor = new THREE.Mesh(new THREE.PlaneGeometry(totalWidth, totalDepth), floorMaterial);
+    floor.rotation.x = -Math.PI/2; floor.position.set((totalWidth/2)-half,0,(totalDepth/2)-half); floor.receiveShadow=true; scene.add(floor);
+
+    // percorrer células e criar paredes conforme flags
+    for(let z=0; z<MAZE_ROWS; z++){
+      for(let x=0; x<MAZE_COLS; x++){
+        const cell = maze[z][x];
+        const cx = x*CELL_SIZE; const cz = z*CELL_SIZE;
+        // norte (N) => z - 0.5 * cell
+        if (cell.walls.N){
+          const wall = new THREE.Mesh(new THREE.BoxGeometry(CELL_SIZE, WALL_HEIGHT, 0.6), wallMaterial);
+          wall.position.set(cx+half, WALL_HEIGHT/2, cz - 0.3);
+          wall.receiveShadow=true; wall.castShadow=true; scene.add(wall);
+          addCollisionBoxForMesh(wall);
+        }
+        if (cell.walls.S){
+          const wall = new THREE.Mesh(new THREE.BoxGeometry(CELL_SIZE, WALL_HEIGHT, 0.6), wallMaterial);
+          wall.position.set(cx+half, WALL_HEIGHT/2, cz + CELL_SIZE + 0.3 - CELL_SIZE);
+          wall.position.z = cz + CELL_SIZE - 0.3;
+          wall.receiveShadow=true; wall.castShadow=true; scene.add(wall);
+          addCollisionBoxForMesh(wall);
+        }
+        if (cell.walls.W){
+          const wall = new THREE.Mesh(new THREE.BoxGeometry(0.6, WALL_HEIGHT, CELL_SIZE), wallMaterial);
+          wall.position.set(cx - 0.3, WALL_HEIGHT/2, cz+half);
+          wall.receiveShadow=true; wall.castShadow=true; scene.add(wall);
+          addCollisionBoxForMesh(wall);
+        }
+        if (cell.walls.E){
+          const wall = new THREE.Mesh(new THREE.BoxGeometry(0.6, WALL_HEIGHT, CELL_SIZE), wallMaterial);
+          wall.position.set(cx + CELL_SIZE - 0.3, WALL_HEIGHT/2, cz+half);
+          wall.receiveShadow=true; wall.castShadow=true; scene.add(wall);
+          addCollisionBoxForMesh(wall);
+        }
+      }
+    }
+  }
+
+  function addCollisionBoxForMesh(mesh){
+    mesh.updateMatrixWorld();
+    const box = new THREE.Box3().setFromObject(mesh);
+    collisionBoxes.push(box);
+  }
+
+  // ====== MONSTRO (simples) ======
+  function createMonster(){
+    // geometry simples
+    const mat = new THREE.MeshLambertMaterial({ color:0x110000, emissive:0x440000, emissiveIntensity:0.2 });
+    const body = new THREE.Mesh(new THREE.CylinderGeometry(0.6,0.9,1.6,8), mat);
+    body.position.y = 1.0;
+    const head = new THREE.Mesh(new THREE.SphereGeometry(0.5,8,8), mat); head.position.y = 2.0;
+    monster = new THREE.Group(); monster.add(body); monster.add(head);
+
+    // spawn em posicao aleatoria distante do jogador
+    const spawnX = (MAZE_COLS-2)*CELL_SIZE; const spawnZ = (MAZE_ROWS-2)*CELL_SIZE;
+    monster.position.set(spawnX,0,spawnZ);
+    scene.add(monster);
+
+    // pontos de patrulha (vizinhos simples)
+    patrolPoints = [ new THREE.Vector3(spawnX,0,spawnZ), new THREE.Vector3(spawnX,0,spawnZ - CELL_SIZE*2), new THREE.Vector3(spawnX - CELL_SIZE*2,0,spawnZ) ];
+
+    // olho
+    const eye = new THREE.PointLight(0xff0000,1,3); eye.position.set(0,2,0.6); monster.add(eye);
+  }
+
+  function updateMonster(){
+    if (!monster) return;
+    const playerPos = new THREE.Vector3(); camera.getWorldPosition(playerPos);
+    const mPos = monster.position;
+    const dist = mPos.distanceTo(playerPos);
+    if (dist < monsterDetectionRadius){
+      // verificar linha de visão: raycaster do monstro ao jogador
+      const dir = playerPos.clone().sub(mPos).normalize();
+      const ray = new THREE.Raycaster(mPos.clone().add(new THREE.Vector3(0,1.2,0)), dir, 0, dist);
+      const objs = []; // verificar colisões com paredes
+      // coletar meshes das colisões (aprox) criando array de meshes a partir de boxes não trivial; fazemos um cast contra floor/scene
+      const intersects = ray.intersectObjects(scene.children, true);
+      if (intersects.length>0 && intersects[0].distance >= dist-0.1){
+        detectionCounter++;
+        if (detectionCounter>20){ monsterState='chase'; monsterAlert.style.display='block'; }
+      } else { detectionCounter = Math.max(0, detectionCounter-1); }
+    } else { detectionCounter = Math.max(0, detectionCounter-1); if (detectionCounter===0 && monsterState==='chase'){ monsterState='patrol'; monsterAlert.style.display='none'; } }
+
+    if (monsterState==='patrol'){
+      const target = patrolPoints[currentPatrolIndex];
+      const dir = target.clone().sub(mPos).normalize();
+      monster.position.add(dir.multiplyScalar(monsterSpeed));
+      if (monster.position.distanceTo(target) < 0.6) currentPatrolIndex = (currentPatrolIndex+1)%patrolPoints.length;
+      monster.lookAt(target);
+    } else {
+      const player = new THREE.Vector3(); camera.getWorldPosition(player);
+      const dir = player.clone().sub(mPos).normalize();
+      monster.position.add(dir.multiplyScalar(chaseSpeed));
+      monster.lookAt(player);
+      if (monster.position.distanceTo(player) < 1.5) endGame();
+    }
+  }
+
+  function endGame(){
+    document.exitPointerLock(); try{ controls.unlock(); }catch(e){}
+    gameOverEl.style.display='block'; finalScoreEl.textContent = roomsVisited;
+  }
+
+  // ====== MOVIMENTO E COLISÃO ======
+  // função que testa se um ponto estaria colidindo com qualquer parede
+  function collidesAt(x,y,z){
+    const p = new THREE.Vector3(x,y,z);
+    for (const box of collisionBoxes){
+      if (box.containsPoint(p)) return true;
+    }
+    return false;
+  }
+
+  // tentativa de mover com checagem de colisão simples (spherical cast)
+  function tryMove(dx, dz){
+    const pos = new THREE.Vector3(); camera.getWorldPosition(pos);
+    const next = pos.clone().add(new THREE.Vector3(dx,0,dz));
+    const radius = 0.4; // raio do "jogador"
+    // amostrar pontos ao redor
+    const samples = [ [0,0], [radius,0], [-radius,0], [0,radius], [0,-radius] ];
+    for (const s of samples){
+      if (collidesAt(next.x + s[0], next.y, next.z + s[1])) return false;
+    }
+    // não colidiu: mover
+    controls.getObject().position.copy(next);
+    return true;
+  }
+
+    function mover(){
+    if (!controls || !controls.isLocked) return;
+
+    const moveSpeed = (keys['ShiftLeft'] || keys['ShiftRight']) ? speed * 1.8 : speed;
+    const direction = new THREE.Vector3();
+    const front = new THREE.Vector3();
+    const right = new THREE.Vector3();
+
+    camera.getWorldDirection(front);
+    front.y = 0;
+    front.normalize();
+
+    right.crossVectors(front, new THREE.Vector3(0,1,0)).normalize();
+
+    if (keys['KeyW']) direction.add(front);
+    if (keys['KeyS']) direction.sub(front);
+    if (keys['KeyA']) direction.sub(right);
+    if (keys['KeyD']) direction.add(right);
+
+    if (direction.lengthSq() === 0) return;
+    direction.normalize().multiplyScalar(moveSpeed);
+
+    tryMove(direction.x, direction.z);
+    }
+
+
+  // ====== atualização de "salas visitadas" (células) ======
+  function updateRoomsVisited(){
+    const pos = new THREE.Vector3(); camera.getWorldPosition(pos);
+    const cellX = Math.floor(pos.x / CELL_SIZE);
+    const cellZ = Math.floor(pos.z / CELL_SIZE);
+    const key = `${cellX},${cellZ}`;
+    if (!visitedCells.has(key)){
+      visitedCells.add(key); roomsVisited++; roomsCountEl.textContent = roomsVisited;
+    }
+  }
+
+  // ====== resize & animate ======
+  function onResize(){ camera.aspect = window.innerWidth/window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth,window.innerHeight); }
+
+  function animate(){ requestAnimationFrame(animate); mover(); updateRoomsVisited(); updateMonster(); renderer.render(scene,camera); }
+
+  // prevenir que o jogador saia do mapa (clamp)
+  // (opcional) --- não implementado por agora
+
+  // ====== util ======
+  function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
+
+  // Iniciar ocultando instruções até o clique
+  // (o init é acionado pelo botão)
+  </script>
+</body>
+</html>
